@@ -40,9 +40,9 @@ const allow_insecure = uci.get(uciconfig, ucisubscription, 'allow_insecure') || 
       user_agent = uci.get(uciconfig, ucisubscription, 'user_agent'),
       via_proxy = uci.get(uciconfig, ucisubscription, 'update_via_proxy') || '0';
 
-const routing_mode = uci.get(uciconfig, ucimain, 'routing_mode') || 'bypass_mainalnd_china';
+const routing_mode = uci.get(uciconfig, ucimain, 'routing_mode') || 'bypass_mainland_china';
 let main_node, main_udp_node;
-if (routing_mode !== 'custom') {
+if (routing_mode !== 'custom' && routing_mode !== 'simple') {
 	main_node = uci.get(uciconfig, ucimain, 'main_node') || 'nil';
 	main_udp_node = uci.get(uciconfig, ucimain, 'main_udp_node') || 'nil';
 }
@@ -803,7 +803,11 @@ function main() {
 
 	let need_restart = (via_proxy !== '1') || added > 0 || updated > 0 || removed > 0;
 	if (!isEmpty(main_node)) {
-		const has_server = !!uci.get_first(uciconfig, ucinode);
+		let has_server = false;
+		uci.foreach(uciconfig, ucinode, (cfg) => {
+			if (!has_server && uci.get(uciconfig, cfg['.name'], 'type') !== 'direct')
+				has_server = true;
+		});
 		if (has_server) {
 			let main_urltest_nodes;
 			if (main_node === 'urltest') {

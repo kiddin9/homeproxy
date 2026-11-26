@@ -151,6 +151,9 @@ function scanMatchedNodeIds(ctx, pattern, meta) {
 		return matched;
 
 	ctx.uci.foreach(ctx.config, ctx.node_type || 'node', (cfg) => {
+		if (cfg.type === 'direct')
+			return;
+
 		if (scanned >= meta.max_scan_nodes) {
 			meta.scan_truncated = true;
 			return;

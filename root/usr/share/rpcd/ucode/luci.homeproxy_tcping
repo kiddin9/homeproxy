@@ -146,7 +146,7 @@ function runtimeNodeTag(hpuci, tag_map, section) {
 	    main_node = hpuci.get('homeproxy', 'config', 'main_node') || 'nil',
 	    main_udp_node = hpuci.get('homeproxy', 'config', 'main_udp_node') || 'nil';
 
-	if (routing_mode !== 'custom') {
+	if (!(routing_mode in ['custom', 'simple'])) {
 		if (section === main_node)
 			return 'main-out';
 

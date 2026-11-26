@@ -189,6 +189,51 @@ export function collect_node_references(uci, config, node_id) {
 			});
 	});
 
+	if (uci.get(config, 'simple', 'default_outbound') === node_id)
+		addReference(refs, {
+			scope: 'simple_default_outbound',
+			section: 'simple',
+			option: 'default_outbound',
+			label: 'Simple Routing / Default outbound'
+		});
+
+	if (uci.get(config, 'simple', 'ruleset_download_detour') === node_id)
+		addReference(refs, {
+			scope: 'simple_ruleset_download_detour',
+			section: 'simple',
+			option: 'ruleset_download_detour',
+			label: 'Simple Routing / Rule set download node'
+		});
+
+	if (uci.get(config, 'simple', 'remote_dns_detour') === node_id)
+		addReference(refs, {
+			scope: 'simple_remote_dns_detour',
+			section: 'simple',
+			option: 'remote_dns_detour',
+			label: 'Simple Routing / Remote DNS node'
+		});
+
+	uci.foreach(config, 'simple_rule', (cfg) => {
+		const section = cfg['.name'],
+		      label = cfg.label || section;
+
+		if (uci.get(config, section, 'node') === node_id)
+			addReference(refs, {
+				scope: 'simple_rule_node',
+				section: section,
+				option: 'node',
+				label: sprintf('Simple Routing / %s / Node', label)
+			});
+
+		if (~index(toArray(uci.get(config, section, 'fallback_nodes')), node_id))
+			addReference(refs, {
+				scope: 'simple_rule_fallback_nodes',
+				section: section,
+				option: 'fallback_nodes',
+				label: sprintf('Simple Routing / %s / Fallback nodes', label)
+			});
+	});
+
 	return refs;
 };
 
@@ -311,6 +356,49 @@ export function cleanup_node_references_for_delete(uci, config, node_id, opts) {
 		if (uci.get(config, cfg['.name'], 'outbound') === node_id) {
 			uci.set(config, cfg['.name'], 'outbound', 'block-out');
 			addCleanupChange(changes, node_id, 'ruleset_outbound', cfg['.name'], 'outbound', 'set', 'block-out');
+			changed = true;
+		}
+	});
+
+	if (uci.get(config, 'simple', 'default_outbound') === node_id) {
+		uci.set(config, 'simple', 'default_outbound', 'block-out');
+		addCleanupChange(changes, node_id, 'simple_default_outbound', 'simple', 'default_outbound', 'set', 'block-out');
+		changed = true;
+	}
+
+	if (uci.get(config, 'simple', 'ruleset_download_detour') === node_id) {
+		uci.delete(config, 'simple', 'ruleset_download_detour');
+		addCleanupChange(changes, node_id, 'simple_ruleset_download_detour', 'simple', 'ruleset_download_detour', 'delete', null);
+		changed = true;
+	}
+
+	if (uci.get(config, 'simple', 'remote_dns_detour') === node_id) {
+		uci.delete(config, 'simple', 'remote_dns_detour');
+		addCleanupChange(changes, node_id, 'simple_remote_dns_detour', 'simple', 'remote_dns_detour', 'delete', null);
+		changed = true;
+	}
+
+	uci.foreach(config, 'simple_rule', (cfg) => {
+		const section = cfg['.name'];
+
+		let before_fb = length(toArray(uci.get(config, section, 'fallback_nodes')));
+		removeListValue(uci, config, section, 'fallback_nodes', node_id);
+		if (length(toArray(uci.get(config, section, 'fallback_nodes'))) !== before_fb) {
+			addCleanupChange(changes, node_id, 'simple_rule_fallback_nodes', section, 'fallback_nodes', 'remove', null);
+			changed = true;
+		}
+
+		if (uci.get(config, section, 'node') === node_id) {
+			let remaining_fb = toArray(uci.get(config, section, 'fallback_nodes'));
+			if (length(remaining_fb)) {
+				const promoted = remaining_fb[0];
+				uci.set(config, section, 'node', promoted);
+				removeListValue(uci, config, section, 'fallback_nodes', promoted);
+				addCleanupChange(changes, node_id, 'simple_rule_node', section, 'node', 'set', promoted);
+			} else {
+				uci.delete(config, section, 'node');
+				addCleanupChange(changes, node_id, 'simple_rule_node', section, 'node', 'delete', null);
+			}
 			changed = true;
 		}
 	});

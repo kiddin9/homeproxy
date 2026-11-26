@@ -7,14 +7,14 @@
 
 'use strict';
 
-import { readfile, writefile } from 'fs';
+import { open, readfile, writefile } from 'fs';
 import { isnan } from 'math';
 import { connect } from 'ubus';
 import { cursor } from 'uci';
 
 import {
 	isEmpty, parseURL, strToBool, strToInt, strToTime,
-	removeBlankAttrs, validation, HP_DIR as DEFAULT_HP_DIR, RUN_DIR as DEFAULT_RUN_DIR
+	removeBlankAttrs, validation, getTime, HP_DIR as DEFAULT_HP_DIR, RUN_DIR as DEFAULT_RUN_DIR
 } from 'homeproxy';
 import {
 	apply_outbound_tag_rename as applyOutboundTagRenameHelper,
@@ -109,6 +109,8 @@ const uciroutingsetting = 'routing',
 
 const ucinode = 'node';
 const uciruleset = 'ruleset';
+const ucisimple = 'simple',
+      ucisimplerule = 'simple_rule';
 
 const routing_mode = uci.get(uciconfig, ucimain, 'routing_mode') || 'bypass_mainland_china';
 const routing_target_max_depth = 20;
@@ -136,20 +138,25 @@ let main_node, main_udp_node, dedicated_udp_node, default_outbound, default_outb
     dns_disable_cache, dns_disable_cache_expire, dns_client_subnet,
     cache_file_store_rdrc, cache_file_rdrc_timeout, direct_domain_list, proxy_domain_list;
 
-/* 非 custom 模式下主节点为空时，仍需读取高级路由和 DNS 设置以支持默认出站兜底。 */
-default_outbound = uci.get(uciconfig, uciroutingsetting, 'default_outbound') || 'nil';
-default_outbound_dns = uci.get(uciconfig, uciroutingsetting, 'default_outbound_dns') || 'default-dns';
-domain_strategy = uci.get(uciconfig, uciroutingsetting, 'domain_strategy');
-dns_default_strategy = uci.get(uciconfig, ucidnssetting, 'default_strategy') ||
-	uci.get(uciconfig, ucidnssetting, 'dns_strategy');
-dns_default_server = uci.get(uciconfig, ucidnssetting, 'default_server') || 'default-dns';
-dns_disable_cache = uci.get(uciconfig, ucidnssetting, 'disable_cache');
-dns_disable_cache_expire = uci.get(uciconfig, ucidnssetting, 'disable_cache_expire');
-dns_client_subnet = uci.get(uciconfig, ucidnssetting, 'client_subnet');
-cache_file_store_rdrc = uci.get(uciconfig, ucidnssetting, 'cache_file_store_rdrc');
-cache_file_rdrc_timeout = uci.get(uciconfig, ucidnssetting, 'cache_file_rdrc_timeout');
+if (routing_mode === 'simple') {
+	/* Simple routing provides its own DNS, outbounds and route rules. */
+	dns_default_strategy = (ipv6_support !== '1') ? 'ipv4_only' : null;
+} else {
+	/* 非 custom 模式下主节点为空时，仍需读取高级路由和 DNS 设置以支持默认出站兜底。 */
+	default_outbound = uci.get(uciconfig, uciroutingsetting, 'default_outbound') || 'nil';
+	default_outbound_dns = uci.get(uciconfig, uciroutingsetting, 'default_outbound_dns') || 'default-dns';
+	domain_strategy = uci.get(uciconfig, uciroutingsetting, 'domain_strategy');
+	dns_default_strategy = uci.get(uciconfig, ucidnssetting, 'default_strategy') ||
+		uci.get(uciconfig, ucidnssetting, 'dns_strategy');
+	dns_default_server = uci.get(uciconfig, ucidnssetting, 'default_server') || 'default-dns';
+	dns_disable_cache = uci.get(uciconfig, ucidnssetting, 'disable_cache');
+	dns_disable_cache_expire = uci.get(uciconfig, ucidnssetting, 'disable_cache_expire');
+	dns_client_subnet = uci.get(uciconfig, ucidnssetting, 'client_subnet');
+	cache_file_store_rdrc = uci.get(uciconfig, ucidnssetting, 'cache_file_store_rdrc');
+	cache_file_rdrc_timeout = uci.get(uciconfig, ucidnssetting, 'cache_file_rdrc_timeout');
+}
 
-if (routing_mode !== 'custom') {
+if (!(routing_mode in ['custom', 'simple'])) {
 	main_node = uci.get(uciconfig, ucimain, 'main_node') || 'nil';
 	main_udp_node = uci.get(uciconfig, ucimain, 'main_udp_node') || 'nil';
 	dedicated_udp_node = !isEmpty(main_udp_node) && !(main_udp_node in ['same', main_node]);
@@ -175,7 +182,7 @@ if (routing_mode !== 'custom') {
 		proxy_domain_list = split(proxy_domain_list, /[\r\n]/);
 }
 
-const use_default_outbound_routing = isEmpty(main_node) && !isEmpty(default_outbound);
+const use_default_outbound_routing = (routing_mode !== 'simple') && isEmpty(main_node) && !isEmpty(default_outbound);
 
 const proxy_mode = uci.get(uciconfig, ucimain, 'proxy_mode') || 'redirect_tproxy',
       default_interface = uci.get(uciconfig, ucicontrol, 'bind_interface');
@@ -196,7 +203,7 @@ if (match(proxy_mode, /redirect/)) {
 	redirect_port = uci.get(uciconfig, 'infra', 'redirect_port') || '5331';
 }
 if (match(proxy_mode, /tproxy/))
-	if (main_udp_node !== 'nil' || routing_mode === 'custom' || use_default_outbound_routing)
+	if (main_udp_node !== 'nil' || routing_mode in ['custom', 'simple'] || use_default_outbound_routing)
 		tproxy_port = uci.get(uciconfig, 'infra', 'tproxy_port') || '5332';
 if (match(proxy_mode, /tun/)) {
 	tun_name = uci.get(uciconfig, uciinfra, 'tun_name') || 'singtun0';
@@ -658,6 +665,359 @@ function assert_no_stale_outbound_tags(client_config) {
 }
 /* Config helper end */
 
+/* Simple routing translation start */
+function simple_array(value) {
+	if (isEmpty(value))
+		return [];
+	return (type(value) === 'array') ? value : [ value ];
+}
+
+/* Use cfg-<section>-out during assembly so outbound_tag.uc renames node tags
+ * to their readable labels and tcping / Clash API / ShadowTLS work seamlessly. */
+function simple_node_tag(name) {
+	return node_outbound_tag(name);
+}
+
+/* "geosite/netflix" -> <base>/geosite/netflix.srs, bare names default to geosite,
+ * and full URLs are used verbatim. */
+function simple_ruleset_url(base, value) {
+	if (match(value, /^https?:\/\//))
+		return value;
+
+	let category = 'geosite', name = value;
+	const parts = split(value, '/');
+	if (length(parts) === 2 && (parts[0] in ['geosite', 'geoip'])) {
+		category = parts[0];
+		name = parts[1];
+	}
+
+	return base + '/' + category + '/' + replace(name, /@/g, '%40') + '.srs';
+}
+
+function simple_log(message) {
+	const logfile = open(RUN_DIR + '/homeproxy.log', 'a');
+	if (!logfile)
+		return;
+
+	logfile.write(`${getTime()} [CLIENT] ${message}\n`);
+	logfile.close();
+}
+
+function simple_track_node(ctx, name) {
+	if (isEmpty(name))
+		return null;
+
+	const node = uci.get_all(uciconfig, name) || {};
+	/* A node deleted from the node page or removed by a subscription update
+	 * leaves a dangling reference. Callers promote a fallback or fail closed;
+	 * never emit an outbound that cannot be resolved. */
+	if (isEmpty(node.type)) {
+		simple_log(sprintf('Simple routing: node %s is missing.', name));
+		return null;
+	}
+
+	ctx.node_cfgs[name] = node;
+	if (node.type === 'direct')
+		ctx.direct_outbounds[simple_node_tag(name)] = true;
+	return name;
+}
+
+/* Only a direct node's own outbound is registered above. URLTest group tags
+ * never are, so a row that mixes direct and proxy nodes keeps proxy DNS. */
+function simple_is_direct_outbound(ctx, tag) {
+	return ctx.direct_outbounds[tag] === true;
+}
+
+function simple_track_outbound(ctx, tag) {
+	if (!~index(ctx.route_outbounds, tag))
+		push(ctx.route_outbounds, tag);
+	return tag;
+}
+
+function simple_add_group(ctx, primary, fallbacks) {
+	let nodes = [ primary ];
+	for (let f in fallbacks)
+		if (f !== primary && !~index(nodes, f))
+			push(nodes, f);
+
+	/* A single node does not need URLTest: reference its outbound directly. */
+	if (length(nodes) === 1)
+		return simple_track_outbound(ctx, simple_node_tag(nodes[0]));
+
+	/* Reuse a group when several rows share the same ordered node sequence. */
+	const signature = join(',', nodes);
+	if (ctx.group_tags[signature])
+		return ctx.group_tags[signature];
+
+	const tag = 'simple-grp-' + length(ctx.groups) + '-out';
+	ctx.group_tags[signature] = tag;
+	push(ctx.groups, { tag: tag, nodes: nodes });
+	return simple_track_outbound(ctx, tag);
+}
+
+function simple_add_ruleset(ctx, base, value) {
+	if (isEmpty(value))
+		return null;
+
+	const url = simple_ruleset_url(base, value);
+	if (ctx.ruleset_tags[url])
+		return ctx.ruleset_tags[url];
+
+	const tag = 'simple-rs-' + length(ctx.rulesets) + '-rule';
+	ctx.ruleset_tags[url] = tag;
+	push(ctx.rulesets, { tag: tag, url: url });
+	return tag;
+}
+
+/* Only GeoSite-like rule sets can be reused in DNS rules. Bare identifiers
+ * default to GeoSite; full URLs without a known category are skipped with a
+ * log instead of risking a DNS rule that references an IP-only rule set. */
+function simple_add_dns_ruleset(ctx, base, value) {
+	if (match(value, /(^|\/)geoip\//))
+		return null;
+
+	if (match(value, /^https?:\/\//) && !match(value, /\/geosite\//)) {
+		simple_log(sprintf('Simple routing: skipping DNS condition for unknown rule set %s.', value));
+		return null;
+	}
+
+	const tag = simple_add_ruleset(ctx, base, value);
+	return tag ? { rule_set: tag } : null;
+}
+
+function simple_add_dns_server(ctx, sb_config, detour) {
+	if (!ctx.remote_dns_used)
+		return null;
+
+	let remote_detour = detour;
+	if (ctx.remote_dns_detour === 'direct-out')
+		remote_detour = 'direct-out';
+	else if (!isEmpty(ctx.remote_dns_detour))
+		remote_detour = ctx.remote_dns_detour;
+	if (isEmpty(remote_detour))
+		return null;
+
+	if (ctx.dns_server_tags[remote_detour])
+		return ctx.dns_server_tags[remote_detour];
+
+	const tag = 'simple-dns-' + length(keys(ctx.dns_server_tags));
+	ctx.dns_server_tags[remote_detour] = tag;
+
+	let dns_addr = ctx.dns_server;
+	if (isEmpty(dns_addr) || dns_addr === 'wan')
+		dns_addr = wan_dns;
+
+	push(sb_config.dns.servers, {
+		tag: tag,
+		domain_resolver: {
+			server: 'default-dns',
+			strategy: (ipv6_support !== '1') ? 'ipv4_only' : null
+		},
+		detour: remote_detour,
+		...parse_dnsserver(dns_addr, 'tcp')
+	});
+	return tag;
+}
+
+const simple = (routing_mode === 'simple') ? {
+	groups: [],
+	group_tags: {},
+	rulesets: [],
+	ruleset_tags: {},
+	node_cfgs: {},
+	rules: [],
+	route_outbounds: [],
+	final: 'direct-out',
+	default_proxy: false,
+	download_detour: null,
+	remote_dns_detour: null,
+	dns_server_tags: {},
+	dns_server: null,
+	china_dns_server: null,
+	cn_ruleset_tag: null,
+	noncn_ruleset_tag: null,
+	geoip_cn_ruleset_tag: null,
+	remote_dns_used: false,
+	cn_dns_enabled: false,
+	dns_rule_count: 0,
+	direct_outbounds: {},
+	health_url: 'https://www.gstatic.com/generate_204',
+	health_interval: null,
+	health_tolerance: 30000,
+	update_interval: '1d',
+	dns_cache_size: '4096',
+	dns_optimistic: '0'
+} : null;
+
+if (simple) {
+	const simple_cfg = uci.get_all(uciconfig, ucisimple) || {};
+	const base = replace(simple_cfg.ruleset_url_base ||
+		'https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo', /\/+$/, '');
+
+	simple.dns_server = simple_cfg.dns_server;
+	simple.china_dns_server = simple_cfg.china_dns_server;
+	simple.health_url = simple_cfg.health_check_url || 'https://www.gstatic.com/generate_204';
+	simple.health_interval = strToTime(simple_cfg.health_check_interval || '180');
+	let failback_tolerance = strToInt(simple_cfg.failback_tolerance);
+	if (type(failback_tolerance) !== 'int' || failback_tolerance < 1 || failback_tolerance > 30000)
+		failback_tolerance = 30000;
+	simple.health_tolerance = failback_tolerance;
+	simple.update_interval = simple_cfg.ruleset_update_interval || '1d';
+	simple.dns_cache_size = simple_cfg.dns_cache_size || '4096';
+	simple.dns_optimistic = simple_cfg.dns_optimistic || '0';
+
+	system('mkdir -p ' + RUN_DIR);
+
+	uci.foreach(uciconfig, ucisimplerule, (rule) => {
+		if (rule.enabled !== '1')
+			return;
+
+		let primary = simple_track_node(simple, rule.node);
+		let fallbacks = [];
+		for (let f in simple_array(rule.fallback_nodes)) {
+			const fb = simple_track_node(simple, f);
+			if (fb)
+				push(fallbacks, fb);
+		}
+
+		let conditions = [], dns_conditions = [];
+
+		const builtin_sets = simple_array(rule.rule_sets);
+		for (let ident in builtin_sets) {
+			const tag = simple_add_ruleset(simple, base, ident);
+			if (tag)
+				push(conditions, { rule_set: tag });
+
+			const dns_condition = simple_add_dns_ruleset(simple, base, ident);
+			if (dns_condition)
+				push(dns_conditions, dns_condition);
+		}
+
+		const custom_sets = simple_array(rule.rule_set_urls);
+		for (let value in custom_sets) {
+			const tag = simple_add_ruleset(simple, base, value);
+			if (tag)
+				push(conditions, { rule_set: tag });
+
+			const dns_condition = simple_add_dns_ruleset(simple, base, value);
+			if (dns_condition)
+				push(dns_conditions, dns_condition);
+		}
+
+		const domains = simple_array(rule.domains);
+		if (length(domains)) {
+			push(conditions, { domain: domains });
+			push(conditions, { domain_suffix: domains });
+			push(dns_conditions, { domain: domains });
+			push(dns_conditions, { domain_suffix: domains });
+		}
+
+		const ip_cidrs = simple_array(rule.ip_cidrs);
+		if (length(ip_cidrs))
+			push(conditions, { ip_cidr: ip_cidrs });
+
+		if (length(conditions)) {
+			let group = null;
+			let blocked = false;
+			const rule_label = rule.label || rule['.name'];
+
+			if (primary) {
+				group = simple_add_group(simple, primary, fallbacks);
+			} else if (length(fallbacks)) {
+				primary = fallbacks[0];
+				group = simple_add_group(simple, primary, fallbacks);
+				simple_log(sprintf('Simple routing: rule %s lost its primary node, promoting %s.',
+					rule['.name'], primary));
+				reportError('warning',
+					sprintf('简洁分流规则 %s 的主节点已不存在，已自动提升备用节点 %s。', rule_label, primary),
+					'请进入 LuCI 界面 -> 服务 -> HomeProxy -> 简洁分流，更新该规则的主节点');
+			} else {
+				group = 'block-out';
+				blocked = true;
+				simple_log(sprintf('Simple routing: rule %s has no valid node, blocking its traffic.',
+					rule['.name']));
+				reportError('warning',
+					sprintf('简洁分流规则 %s 没有可用节点，已在本次生成中阻断该规则流量。', rule_label),
+					'请进入 LuCI 界面 -> 服务 -> HomeProxy -> 简洁分流，为该规则重新选择有效节点');
+			}
+
+			const direct_group = simple_is_direct_outbound(simple, group);
+
+			push(simple.rules, {
+				group: group,
+				conditions: conditions,
+				dns_conditions: blocked ? [] : dns_conditions
+			});
+			if (!blocked && !direct_group && length(dns_conditions))
+				simple.dns_rule_count = simple.dns_rule_count + 1;
+		}
+	});
+
+	const final_node = simple_cfg.default_outbound || 'direct-out';
+	if (final_node in ['direct-out', 'block-out'])
+		simple.final = final_node;
+	else if (simple_track_node(simple, final_node)) {
+		simple.final = simple_node_tag(final_node);
+		simple_track_outbound(simple, simple.final);
+	} else {
+		simple.final = 'block-out';
+		simple_log(sprintf('Simple routing: default outbound %s is missing, blocking unmatched traffic.', final_node));
+		reportError('warning',
+			sprintf('简洁分流默认出站引用了已删除的节点：%s，已在本次生成中回退为阻断出站。', final_node),
+			'请进入 LuCI 界面 -> 服务 -> HomeProxy -> 简洁分流，重新选择默认出站');
+	}
+	simple.default_proxy = true;
+	if (simple.final in ['direct-out', 'block-out'] || simple_is_direct_outbound(simple, simple.final))
+		simple.default_proxy = false;
+
+	const dns_node = simple_cfg.remote_dns_detour;
+	if (dns_node === 'wan' || dns_node === 'direct-out')
+		simple.remote_dns_detour = dns_node;
+	else if (simple_track_node(simple, dns_node)) {
+		simple.remote_dns_detour = simple_node_tag(dns_node);
+		simple_track_outbound(simple, simple.remote_dns_detour);
+	} else if (!isEmpty(dns_node)) {
+		simple_log(sprintf('Simple routing: remote DNS node %s is missing, using automatic DNS routing.', dns_node));
+		reportError('warning',
+			sprintf('简洁分流远程 DNS 节点 %s 已不存在，已临时回退为自动模式。', dns_node),
+			'请进入 LuCI 界面 -> 服务 -> HomeProxy -> 简洁分流，检查远程 DNS 节点设置');
+	}
+
+	const download_node = simple_cfg.ruleset_download_detour;
+	if (download_node === 'direct-out')
+		simple.download_detour = null;
+	else if (simple_track_node(simple, download_node)) {
+		simple.download_detour = simple_node_tag(download_node);
+		simple_track_outbound(simple, simple.download_detour);
+	} else {
+		if (!isEmpty(download_node)) {
+			simple_log(sprintf('Simple routing: download node %s is missing, using automatic selection.', download_node));
+			reportError('warning',
+				sprintf('简洁分流规则集下载节点 %s 已不存在，已临时回退为自动选择。', download_node),
+				'请进入 LuCI 界面 -> 服务 -> HomeProxy -> 简洁分流，检查规则集下载节点设置');
+		}
+		for (let tag in simple.route_outbounds)
+			if (isEmpty(simple.download_detour) && !simple_is_direct_outbound(simple, tag))
+				simple.download_detour = tag;
+		if (isEmpty(simple.download_detour))
+			for (let name in keys(simple.node_cfgs))
+				if (isEmpty(simple.download_detour) && !simple_is_direct_outbound(simple, simple_node_tag(name)))
+					simple.download_detour = simple_node_tag(name);
+	}
+
+	simple.remote_dns_used = (simple.remote_dns_detour !== 'wan') &&
+		(simple.default_proxy || simple.dns_rule_count > 0) &&
+		(length(simple.route_outbounds) > 0 || !isEmpty(simple.remote_dns_detour));
+
+	if (simple.remote_dns_used && !isEmpty(simple.china_dns_server) && simple.china_dns_server !== 'nil') {
+		simple.cn_ruleset_tag = simple_add_ruleset(simple, base, 'geosite/geolocation-cn');
+		simple.noncn_ruleset_tag = simple_add_ruleset(simple, base, 'geosite/geolocation-!cn');
+		simple.geoip_cn_ruleset_tag = simple_add_ruleset(simple, base, 'geoip/cn');
+		simple.cn_dns_enabled = true;
+	}
+}
+/* Simple routing translation end */
+
 const config = {};
 
 /* Log */
@@ -850,6 +1210,100 @@ if (!isEmpty(main_node)) {
 		config.dns.rules = null;
 
 	config.dns.final = get_resolver(dns_default_server);
+} else if (simple) {
+	/* Return expired answers immediately and refresh them in the background
+	 * (sing-box 1.14+, default stale window: 3 days). Opt-in: a shorter TTL
+	 * keeps the cache closer to the upstream view. */
+	config.dns.optimistic = strToBool(simple.dns_optimistic);
+
+	/* Keep the sing-box LRU in step with the dnsmasq cache. sing-box defaults
+	 * to 1024 entries, which would evict answers that dnsmasq still considers
+	 * hot. Zero keeps the sing-box default. */
+	let cache_capacity = strToInt(simple.dns_cache_size);
+	if (cache_capacity) {
+		if (cache_capacity < 1024)
+			cache_capacity = 1024;
+		else if (cache_capacity > 10000)
+			cache_capacity = 10000;
+		config.dns.cache_capacity = cache_capacity;
+	}
+
+	/* Domestic DNS resolves over a direct connection so Chinese sites keep
+	 * their local CDN addresses. Define it before the per-row DNS rules. */
+	if (simple.cn_dns_enabled) {
+		let china_dns_addr = simple.china_dns_server;
+		if (china_dns_addr === 'wan')
+			china_dns_addr = wan_dns;
+
+		push(config.dns.servers, {
+			tag: 'china-dns',
+			domain_resolver: { server: 'default-dns' },
+			detour: self_mark ? 'direct-out' : null,
+			...parse_dnsserver(china_dns_addr)
+		});
+	}
+
+	/* DNS rules mirror the ordered routing rows and use the same domain
+	 * conditions, so a domain is resolved through a resolver matching the
+	 * outbound that carries its data: proxy rows use their own remote DNS,
+	 * direct rows resolve locally. GeoIP / IP CIDR conditions cannot be
+	 * evaluated at the DNS stage and are not part of dns_conditions. */
+	for (let r in simple.rules) {
+		if (!length(r.dns_conditions))
+			continue;
+
+		let dns_tag;
+		if (simple_is_direct_outbound(simple, r.group))
+			dns_tag = simple.cn_dns_enabled ? 'china-dns' : 'default-dns';
+		else
+			dns_tag = simple_add_dns_server(simple, config, r.group);
+		if (!dns_tag)
+			continue;
+
+		push(config.dns.rules, {
+			type: 'logical',
+			mode: 'or',
+			rules: r.dns_conditions,
+			action: 'route',
+			server: dns_tag
+		});
+	}
+
+	config.dns.final = 'default-dns';
+	if (simple.default_proxy) {
+		const final_dns = simple_add_dns_server(simple, config, simple.final);
+		if (final_dns)
+			config.dns.final = final_dns;
+	}
+
+	/* Fallback for domestic domains not covered by any row: keep the local
+	 * CDN address even when the default DNS final goes through a proxy.
+	 * Explicit per-row DNS rules above take precedence. */
+	if (simple.cn_dns_enabled) {
+		push(config.dns.rules, {
+			rule_set: simple.cn_ruleset_tag,
+			action: 'route',
+			server: 'china-dns'
+		});
+		push(config.dns.rules, {
+			type: 'logical',
+			mode: 'and',
+			rules: [
+				{
+					rule_set: simple.noncn_ruleset_tag,
+					invert: true
+				},
+				{
+					rule_set: simple.geoip_cn_ruleset_tag
+				}
+			],
+			action: 'route',
+			server: 'china-dns'
+		});
+	}
+
+	if (isEmpty(config.dns.rules))
+		config.dns.rules = null;
 }
 /* DNS end */
 
@@ -1088,6 +1542,35 @@ if (!isEmpty(main_node)) {
 		if (cfg.enabled === '1' && cfg.action === 'route')
 			push_routing_target_outbound(config, cfg.outbound, routing_nodes);
 	});
+} else if (simple) {
+	/* One outbound per referenced node, shared by all groups using it.
+	 * Delegate to push_node_outbound so SS2022 + ShadowTLS detours and
+	 * WireGuard endpoints work identically across modes. */
+	for (let name in keys(simple.node_cfgs)) {
+		const node = simple.node_cfgs[name];
+		const dial_cfg = (node.type !== 'direct' && node.type !== 'block')
+			? { domain_resolver: 'default-dns' }
+			: null;
+		push_node_outbound(config, node, simple_node_tag(name), dial_cfg);
+	}
+
+	/* Only multi-node rows need URLTest. Outbound order is the failover
+	 * priority: sing-box keeps the selected node unless a candidate beats it
+	 * by more than "tolerance" ms, and falls through when a node fails. */
+	for (let g in simple.groups) {
+		push(config.outbounds, {
+			type: 'urltest',
+			tag: g.tag,
+			outbounds: map(g.nodes, (n) => simple_node_tag(n)),
+			url: simple.health_url,
+			interval: simple.health_interval,
+			tolerance: simple.health_tolerance,
+			interrupt_exist_connections: true
+		});
+	}
+
+	simple_log(sprintf('Simple routing: generated %d node outbounds and %d URLTest groups.',
+		length(keys(simple.node_cfgs)), length(simple.groups)));
 }
 
 if (isEmpty(config.endpoints))
@@ -1260,13 +1743,67 @@ if (!isEmpty(main_node)) {
 			update_interval: cfg.update_interval
 		});
 	});
+} else if (simple) {
+	config.route.default_domain_resolver = {
+		action: 'route',
+		server: 'default-dns',
+		strategy: (ipv6_support !== '1') ? 'prefer_ipv4' : null
+	};
+
+	for (let r in simple.rules) {
+		const route_rule = {
+			type: 'logical',
+			mode: 'or',
+			rules: r.conditions
+		};
+
+		/* A rule without any usable node must fail closed. Use the explicit
+		 * reject action instead of routing to the legacy block outbound. */
+		if (r.group === 'block-out') {
+			route_rule.action = 'reject';
+		} else {
+			route_rule.action = 'route';
+			route_rule.outbound = r.group;
+		}
+
+		push(config.route.rules, route_rule);
+	}
+
+	config.route.final = simple.final;
+
+	for (let rs in simple.rulesets)
+		push(config.route.rule_set, {
+			type: 'remote',
+			tag: rs.tag,
+			format: 'binary',
+			url: rs.url,
+			download_detour: simple.download_detour,
+			update_interval: simple.update_interval
+		});
+
+	for (let rs in simple.rulesets)
+		simple_log(sprintf('Simple routing: queued remote rule set %s via %s.',
+			rs.url, simple.download_detour || 'direct-out'));
+
+	simple_log(sprintf('Simple routing: %d remote rule sets queued; runtime results are in sing-box-c.log.',
+		length(simple.rulesets)));
+	simple_log(sprintf('Simple routing: DNS final %s; %d proxy DNS rules; CN split %s; remote DNS mode %s.',
+		config.dns.final, simple.dns_rule_count,
+		simple.cn_dns_enabled ? 'enabled' : 'disabled',
+		simple.remote_dns_detour || 'auto'));
+	simple_log(sprintf('Simple routing: sing-box DNS cache capacity %s; optimistic cache %s.',
+		config.dns.cache_capacity || 'default',
+		strToBool(simple.dns_optimistic) ? 'enabled' : 'disabled'));
+
+	if (isEmpty(config.route.rule_set))
+		config.route.rule_set = null;
 }
 /* Routing rules end */
 
 /* Experimental start */
 config.experimental = {};
 
-if (routing_mode in ['bypass_mainland_china', 'custom'])
+if (routing_mode in ['bypass_mainland_china', 'custom', 'simple'])
 	config.experimental.cache_file = {
 			enabled: true,
 			path: RUN_DIR + '/cache.db',

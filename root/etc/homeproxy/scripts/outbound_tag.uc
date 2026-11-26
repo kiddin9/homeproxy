@@ -31,6 +31,9 @@ function conflicts_outbound_tag(tag, used_tags) {
 	       match(tag, /^cfg-.+-out-shadowtls$/) ||
 	       match(tag, /^cfg-.+-dns$/) ||
 	       match(tag, /^cfg-.+-rule$/) ||
+	       match(tag, /^simple-(grp|n)-.+-out$/) ||
+	       match(tag, /^simple-rs-.+-rule$/) ||
+	       match(tag, /^simple-dns-[0-9]+$/) ||
 	       match(tag, /-out-shadowtls$/);
 }
 
