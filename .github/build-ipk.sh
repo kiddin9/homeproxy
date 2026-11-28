@@ -128,7 +128,6 @@ default_postinst
 
 	echo -e '#!/bin/sh
 export PKG_UPGRADE=1
-#!/bin/sh
 [ "${IPKG_NO_SCRIPT}" = "1" ] && exit 0
 [ -s ${IPKG_INSTROOT}/lib/functions.sh ] || exit 0
 . ${IPKG_INSTROOT}/lib/functions.sh
@@ -200,12 +199,17 @@ else
 default_postinst $0 $@' > "$TEMP_PKG_DIR/CONTROL/postinst"
 	chmod 0755 "$TEMP_PKG_DIR/CONTROL/postinst"
 
-	echo -e "[ -n "\${IPKG_INSTROOT}" ] || {
-	(. /etc/uci-defaults/$PKG_NAME) && rm -f /etc/uci-defaults/$PKG_NAME
-	rm -f /tmp/luci-indexcache
-	rm -rf /tmp/luci-modulecache/
-	exit 0
-}" > "$TEMP_PKG_DIR/CONTROL/postinst-pkg"
+	cat > "$TEMP_PKG_DIR/CONTROL/postinst-pkg" <<-'EOF'
+	[ -n "${IPKG_INSTROOT}" ] || {
+		for script in luci-homeproxy luci-homeproxy-migration; do
+			[ -f "/etc/uci-defaults/$script" ] || continue
+			( . "/etc/uci-defaults/$script" ) && rm -f "/etc/uci-defaults/$script"
+		done
+		rm -f /tmp/luci-indexcache*
+		rm -rf /tmp/luci-modulecache/
+		exit 0
+	}
+	EOF
 	chmod 0755 "$TEMP_PKG_DIR/CONTROL/postinst-pkg"
 
 	echo -e '#!/bin/sh
